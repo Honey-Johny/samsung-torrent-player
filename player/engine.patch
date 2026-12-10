@@ -1,0 +1,728 @@
+diff --git a/service/HttpApi.cs b/service/HttpApi.cs
+index d011e49..77ce59a 100644
+--- a/service/HttpApi.cs
++++ b/service/HttpApi.cs
+@@ -526,6 +526,10 @@ namespace TorrStreamTorrServer
+         /// <summary>true — соединение можно держать для следующего запроса</summary>
+         bool Handle(TcpClient client, Stream s, Request req)
+         {
++            bool local = SameDevice(client);
++            if (req.Path == "/pair" || req.Path.StartsWith("/send/"))
++                return Pair(s, req, local);
++            if (!local) return SendText(s, req, 404, "");
+             // Заблокированный адрес (за прокси — из X-Forwarded-For): 403 и закрыть.
+             // Приложение на этом устройстве (local.key) пускаем всегда
+             if (Blocklist.Refuse(ClientIp(client, req)) &&
+@@ -541,6 +545,7 @@ namespace TorrStreamTorrServer
+             string path = req.Path.TrimEnd('/');
+             try
+             {
++                if (path != "/echo" && path != "/torrents" && !path.StartsWith("/stream/")) return SendText(s, req, 404, "");
+                 if (path == "/echo") return SendText(s, req, 200, TorrEngine.EchoVersion);
+                 if (path == "/favicon.ico") { WriteHead(s, req, 204, null, 0, null, req.KeepAlive); return true; }
+                 var c = req.Caller = Identify(client, req);
+@@ -726,7 +731,14 @@ namespace TorrStreamTorrServer
+                 {
+                     var e = engine.Get(hash);
+                     if (e == null || !Visible(c, e)) return SendText(s, req, 404, "torrent not found");
+-                    return SendJson(s, req, Status(c, e));
++                    if (o.Bool("watching") == true) engine.KeepOpen(e);
++                    if (o.Bool("paused").HasValue && o.Bool("watching") == true)
++                        engine.PlaybackHeartbeat(e, (int)(o.Num("file_id") ?? 0), o.Str("session"),
++                            o.Num("after_reader") ?? 0, o.Bool("paused") == true, o.Num("available_ram") ?? 0);
++                    var w = new JsonWriter();
++                    engine.WriteStatus(w, e, accounts.Own(ListOwner(c), e.Hash), fileId: (int)(o.Num("file_id") ?? 0),
++                        offset: o.Num("position_bytes") ?? -1, session: o.Str("session"), afterReader: o.Num("after_reader") ?? 0);
++                    return SendJson(s, req, w.ToString());
+                 }
+                 case "set":
+                 {
+@@ -911,6 +923,7 @@ namespace TorrStreamTorrServer
+                 var job = StartPreload(e, stat, Remote(client));
+                 while (!job.Wait(500))
+                     if (Gone(client)) return false;
++                if (!job.Result) return SendText(s, req, 503, "Предзагрузка прервана. Выберите фильм для повторной попытки.");
+                 return SendJson(s, req, Status(c, e));
+             }
+             return ServeFile(client, s, req, c, e, stat);
+@@ -929,12 +942,19 @@ namespace TorrStreamTorrServer
+                 // Без клиента не бесконечно: пиров нет — 3 минуты без прогресса, и
+                 // хватит (торрент иначе не закроется). Закрыли торрент — читатели
+                 // предзагрузки закрываются сами (Read → −1)
+-                long lastBytes = -1, lastChange = Ms();
++                var progressLock = new object();
++                long lastBytes = -1, lastPayload = -1, lastChange = Ms();
+                 Func<bool> stalled = () =>
+                 {
+-                    long b = e.PreloadedBytes;
+-                    if (b != lastBytes) { lastBytes = b; lastChange = Ms(); return false; }
+-                    return Ms() - lastChange > PreloadStallMs;
++                    lock (progressLock)
++                    {
++                        long b = System.Threading.Interlocked.Read(ref e.PreloadedBytes);
++                        long payload = e.Manager?.Monitor.DataBytesReceived ?? 0;
++                        if (b != lastBytes || payload != lastPayload) lastChange = Ms();
++                        lastBytes = b;
++                        lastPayload = payload;
++                        return Ms() - lastChange > PreloadStallMs;
++                    }
+                 };
+                 // Свой поток (LongRunning): предзагрузка ждёт куски минутами, а пул нужен MonoTorrent
+                 var job = System.Threading.Tasks.Task.Factory.StartNew(() =>
+@@ -1105,7 +1125,7 @@ namespace TorrStreamTorrServer
+             // Samsung и XviD/DivX в AVI: до главного читателя — им должен быть последний открытый
+             long[] avi = start < AviFix.HeadSize && AviFix.IsAvi(f.Path) && AviFix.ForClient(req.Header("User-Agent"))
+                 ? AviPatches(client, e, f) : null;
+-            var reader = engine.OpenReader(e, f, start);
++            var reader = engine.OpenReader(e, f, start, playbackSession: req.Q("session"));
+             // Кто смотрит — для «Потоков», счёта зрителей (балансировка) и трафика
+             var info = Streams.Begin(new StreamInfo
+             {
+@@ -1136,6 +1156,7 @@ namespace TorrStreamTorrServer
+                     s.Write(buf, 0, n);
+                     left -= n;
+                     sent += n;
++                    System.Threading.Interlocked.Exchange(ref reader.SentThrough, start + sent);
+                     info.Sent = sentBefore + sent;
+                     // Трафик — порциями: в статистике виден и идущий просмотр
+                     if (sent - counted >= 4 << 20) { accounts.AddHttp(c.Login, c.Remote, sent - counted); counted = sent; }
+diff --git a/service/Program.cs b/service/Program.cs
+index 82db7fd..11f73e4 100644
+--- a/service/Program.cs
++++ b/service/Program.cs
+@@ -21,10 +21,10 @@ namespace TorrStreamTorrServer
+         {
+             base.OnCreate();
+             // Журнал службы на телевизоре не прочитать — код первого входа покажет страница пакета (app/)
+-            host = new TorrServerHost { LocalSetupCode = true };
++            host = new TorrServerHost();
+             try
+             {
+-                host.Start(Application.Current.DirectoryInfo.Data, TorrServerHost.DefaultPort, msg => Tizen.Log.Info(LogTag, msg));
++                host.Start(Application.Current.DirectoryInfo.Data, 17853, msg => Tizen.Log.Info(LogTag, msg));
+             }
+             catch (Exception e)
+             {
+diff --git a/service/TorrEngine.cs b/service/TorrEngine.cs
+index b988dc7..677923b 100644
+--- a/service/TorrEngine.cs
++++ b/service/TorrEngine.cs
+@@ -29,6 +29,8 @@ namespace TorrStreamTorrServer
+ {
+     public class FileStat
+     {
++        public string MediaTitle;
++        public long DurationMs, DurationProbeAt = -1;
+         public int Id;              // с 1, в порядке файлов торрента — как у TorrServer
+         public string Path;         // с названием торрента в начале, если файлов несколько
+         public long Length;
+@@ -51,6 +53,9 @@ namespace TorrStreamTorrServer
+         // Открыт сейчас
+         public TorrentManager Manager;
+         public PieceStore Store;
++        public TorrReader LastMediaReader, PauseWindow;
++        public long PauseUpdatedMs, CacheGrewMs;
++        public bool MemoryLimited;
+         public string SaveDir;
+         public Task Activation;
+         // Открытие и закрытие — строго по очереди: иначе закрытие по простою и
+@@ -66,6 +71,7 @@ namespace TorrStreamTorrServer
+         public TorrDiag Diag = new TorrDiag();
+         public bool Preloading;
+         public long PreloadedBytes, PreloadSize;
++        public long HeadDone, HeadGoal, TailDone, TailGoal;
+         // Окна читателей в кусках: пары [начало, конец]. Protect — окно главного
+         // читателя и куски под позициями всех читателей: их не вытесняем никогда.
+         // ProtectSoft — окна остальных читателей: их вытесняем, когда кэш полон, а
+@@ -130,6 +136,7 @@ namespace TorrStreamTorrServer
+             BufferNeed = 0;
+             NextBufferCheckMs = 0;
+             StartLogged = false;
++            LastBoostMs = -1; Boosts = 0; Trackers.Clear();
+         }
+     }
+ 
+@@ -178,6 +185,8 @@ namespace TorrStreamTorrServer
+         // Дальше этого места (от начала файла) окно не качает: −1 — без предела.
+         // У ридеров предзагрузки — их участок, как SetReadahead(0) у TorrServer
+         public long Limit = -1;
++        public long RequestStart, SentThrough;
++        public string PlaybackSession;
+         public long Seq;
+         // Читатель предзагрузки: главным становится, только если других читателей
+         // нет. Иначе прогрев (следующая серия, начало файла при «Продолжить»)
+@@ -394,7 +403,7 @@ namespace TorrStreamTorrServer
+                 MaximumUploadRate = Settings.UploadRateLimit * 1024,
+                 // Веб-сиды (url-list) — уже через 5 с, если пиры дают меньше 15 КБ/с:
+                 // по умолчанию MonoTorrent ждёт минуту, а плеер столько не ждёт
+-                WebSeedDelay = TimeSpan.FromSeconds(5),
++                WebSeedDelay = TimeSpan.FromDays(365),
+                 ReportedListenEndPoints = ReportedEndPoints(),
+             };
+             // Подключение к пирам — своё (PeerConnector.cs): в netstandard2.0-сборке
+@@ -648,6 +657,12 @@ namespace TorrStreamTorrServer
+             lock (sync) return entries.TryGetValue(hash.Trim().ToLowerInvariant(), out var e) ? e : null;
+         }
+ 
++        // Only a foreground status poll keeps the entry alive; background lists do not.
++        public void KeepOpen(TorrEntry e)
++        {
++            lock (sync) if (e.Manager != null) e.LastActiveMs = Now();
++        }
++
+         /// <summary>
+         /// Найти или добавить торрент по ссылке (magnet, хэш, http(s) на .torrent)
+         /// и открыть его. Метаданные приходят потом — WaitInfo
+@@ -667,6 +682,8 @@ namespace TorrStreamTorrServer
+ 
+             if (link.StartsWith("magnet:", StringComparison.OrdinalIgnoreCase))
+                 magnet = WithRetrackers(MagnetLink.Parse(link));
++            else if (link.StartsWith("torrent64:", StringComparison.Ordinal))
++                torrent = Torrent.Load(Convert.FromBase64String(link.Substring("torrent64:".Length)));
+             else if (link.StartsWith("http://", StringComparison.OrdinalIgnoreCase) || link.StartsWith("https://", StringComparison.OrdinalIgnoreCase))
+             {
+                 var bytes = await http.GetByteArrayAsync(link).ConfigureAwait(false);
+@@ -704,6 +721,16 @@ namespace TorrStreamTorrServer
+             if (save) SaveDb();
+             ApplyPoster(e, poster);
+             await EnsureActiveAsync(e, magnet, torrent).ConfigureAwait(false);
++            if (link.StartsWith("magnet:?", StringComparison.OrdinalIgnoreCase) && e.Manager != null)
++            {
++                foreach (string entry in link.Substring(8).Split('&').Where(x => x.StartsWith("x.pe=")).Take(8))
++                {
++                    if (Uri.TryCreate("ipv4://" + Uri.UnescapeDataString(entry.Substring(5)), UriKind.Absolute, out var peer)
++                        && peer.Port > 0 && IPAddress.TryParse(peer.Host, out var address)
++                        && address.AddressFamily == AddressFamily.InterNetwork)
++                        await e.Manager.AddPeersAsync(new[] { new PeerInfo(peer) }).ConfigureAwait(false);
++                }
++            }
+             return e;
+         }
+ 
+@@ -910,7 +937,7 @@ namespace TorrStreamTorrServer
+                 EnsureStore(e);
+                 save = e.InDb;
+             }
+-            AddWebSeeds(e, m);
++            m.Torrent?.HttpSeeds.Clear();
+             long metaMs = Now() - e.OpenedMs;
+             bool waited;
+             lock (e.Diag)
+@@ -970,7 +997,7 @@ namespace TorrStreamTorrServer
+             if (e.Store != null) return e.Store;
+             var t = e.Manager?.Torrent;
+             if (t == null) return null;
+-            var store = new PieceStore(t.PieceLength, t.PieceCount, t.Size, Settings.CacheSize);
++            var store = new PieceStore(t.PieceLength, t.PieceCount, t.Size, Math.Min(Settings.CacheSize, 128L << 20));
+             store.Protection = p =>
+             {
+                 if (InRanges(e.Protect, p)) return PieceStore.ProtectHard;
+@@ -1317,6 +1344,8 @@ namespace TorrStreamTorrServer
+                 // Открытие, которое ждёт Gate (запрос пришёл во время закрытия), — не трогаем
+                 if (e.Activation != null && e.Activation.IsCompleted) e.Activation = null;
+                 e.Readers.Clear();
++                e.LastMediaReader = e.PauseWindow = null;
++                e.MemoryLimited = false; e.CacheGrewMs = 0;
+                 // Файлы — без привязки к закрытому TorrentManager: иначе запрос сразу
+                 // после закрытия (фронтенд шлёт drop и тут же открывает снова)
+                 // счёл бы метаданные готовыми и читал файлы старого менеджера
+@@ -1467,13 +1496,19 @@ namespace TorrStreamTorrServer
+                 foreach (var e in entries.Values)
+                 {
+                     if (e.Manager == null) continue;
+-                    if (e.Readers.Count > 0 || e.Preloading)
++                    if (e.Readers.Count > 0 || e.Preloading || e.PauseWindow != null)
+                     {
+                         // Смотрят — не закрываем, но прогрев останавливаем, а кэш ужимаем:
+                         // раньше такой торрент не отдавал ничего, и систему спасало
+                         // только закрытие всей службы
+                         if (e.Preloading) e.PreloadStop++;
+-                        if (e.Store != null) watched.Add(e.Store);
++                        if (e.Store != null)
++                        {
++                            e.MemoryLimited = true;
++                            e.Store.Capacity = Math.Min(e.Store.Capacity, (hard ? 64L : 96L) << 20);
++                            UpdateProtect(e);
++                            watched.Add(e.Store);
++                        }
+                         continue;
+                     }
+                     if (now < e.KeepUntilMs)
+@@ -1513,12 +1548,18 @@ namespace TorrStreamTorrServer
+             var idle = new List<KeyValuePair<TorrEntry, long>>();
+             long now = Now();
+             var reports = new List<string>();
++            var waitingForMetadata = new List<KeyValuePair<TorrEntry,TorrentManager>>();
+             var rotate = new List<KeyValuePair<TorrEntry, bool>>();
+             var snapshot = new List<KeyValuePair<TorrEntry, TorrentManager>>();
+             lock (sync)
+             {
+                 foreach (var e in entries.Values)
+                 {
++                    if (e.PauseWindow != null && now - e.PauseUpdatedMs > 8000)
++                    {
++                        e.PauseWindow = null;
++                        UpdateProtect(e);
++                    }
+                     if (e.Readers.Count > 0) ExpireLingering(e, now);
+                     if (e.Manager != null && e.Manager.HasMetadata && now - e.OpenedMs >= SavedPeers.SnapshotMs && now - e.Diag.LastPeerSnapshotMs >= SavedPeers.SnapshotMs)
+                     {
+@@ -1530,6 +1571,7 @@ namespace TorrStreamTorrServer
+                     if (e.Manager != null)
+                     {
+                         bool noInfo = !e.Manager.HasMetadata;
++                        if (noInfo) waitingForMetadata.Add(new KeyValuePair<TorrEntry,TorrentManager>(e,e.Manager));
+                         long every = noInfo ? 15000 : 30000;
+                         if ((noInfo || e.Readers.Count > 0) && now - e.Diag.LastReportMs >= every && now - e.OpenedMs >= 10000)
+                         {
+@@ -1546,6 +1588,8 @@ namespace TorrStreamTorrServer
+             try { SampleTraffic(); } catch (Exception ex) { log("трафик: " + ex.Message); }
+             try { dhtBoot?.Tick(engine != null && engine.IsRunning, now); } catch (Exception ex) { log("DHT: " + ex.Message); }
+             // Вне sync: PeerRotation ждёт главный цикл MonoTorrent, а его обработчики берут sync
++            foreach (var kv in waitingForMetadata)
++                try { Boost(kv.Key, kv.Value, now); } catch (Exception ex) { log("metadata discovery: " + ex.Message); }
+             foreach (var kv in rotate)
+             {
+                 string r = kv.Key.Rotation.Tick(engine, kv.Key.Manager, Settings.ConnectionsLimit, kv.Value, now);
+@@ -1578,7 +1622,8 @@ namespace TorrStreamTorrServer
+         /// </summary>
+         void Boost(TorrEntry e, TorrentManager m, long now)
+         {
+-            if (m.Torrent == null || m.Torrent.IsPrivate || now - e.OpenedMs < BoostAfterOpenMs) return;
++            bool metadata = !m.HasMetadata;
++            if (m != e.Manager || m.Torrent?.IsPrivate == true || now - e.OpenedMs < BoostAfterOpenMs) return;
+             if (m.OpenConnections >= Math.Max(4, Settings.ConnectionsLimit / 2) || m.Peers.Available > 0 || e.Pool.Extra > 0 || Connecting(m) > 0) return;
+             var d = e.Diag;
+             lock (d)
+@@ -1599,8 +1644,11 @@ namespace TorrStreamTorrServer
+             foreach (var tier in m.TrackerManager.Tiers.ToList())
+             {
+                 var t = tier.ActiveTracker;
+-                if (t == null || !tier.LastAnnounceSucceeded) continue;
+-                if (tier.TimeSinceLastAnnounce.TotalMilliseconds < Math.Max(BoostTrackerMs, t.MinUpdateInterval.TotalMilliseconds)) continue;
++                if (t == null || (!metadata && !tier.LastAnnounceSucceeded)) continue;
++                // A failed first announce gives no addresses. Retry this torrent's own
++                // tracker while waiting for metadata, respecting its minimum interval.
++                long minDelay = metadata && !tier.LastAnnounceSucceeded ? BoostEveryMs : BoostTrackerMs;
++                if (tier.TimeSinceLastAnnounce.TotalMilliseconds < Math.Max(minDelay, t.MinUpdateInterval.TotalMilliseconds)) continue;
+                 asked++;
+                 // Анонс одному трекеру — без проверки интервала уровня (её мы сделали выше)
+                 _ = Task.Run(async () => { try { await m.TrackerManager.AnnounceAsync(t, CancellationToken.None); } catch { } });
+@@ -1708,9 +1756,9 @@ namespace TorrStreamTorrServer
+         }
+ 
+         /// <summary>measure — первый такой читатель задаёт замер старта (у предзагрузки — читатель начала, не конца)</summary>
+-        public TorrReader OpenReader(TorrEntry e, FileStat f, long position, long limit = -1, bool measure = true, bool preload = false)
++        public TorrReader OpenReader(TorrEntry e, FileStat f, long position, long limit = -1, bool measure = true, bool preload = false, string playbackSession = null)
+         {
+-            var r = new TorrReader { Entry = e, Stat = f, Position = position, Limit = limit, Seq = Interlocked.Increment(ref readerSeq), OpenedMs = Now(), Preload = preload };
++            var r = new TorrReader { Entry = e, Stat = f, Position = position, RequestStart = position, SentThrough = position, PlaybackSession = playbackSession, Limit = limit, Seq = Interlocked.Increment(ref readerSeq), OpenedMs = Now(), Preload = preload };
+             if (measure && f.File != null)
+                 lock (e.Diag)
+                     if (e.Diag.FirstReadMs < 0)
+@@ -1729,6 +1777,9 @@ namespace TorrStreamTorrServer
+                     x.Closed = true;
+                     return true;
+                 });
++                if (!preload && !string.IsNullOrEmpty(playbackSession) &&
++                    (position == 0 || position < f.Length - Math.Max(8L << 20, PieceLengthOf(e))))
++                    e.LastMediaReader = r;
+                 e.Readers.Add(r);
+                 e.LastActiveMs = Now();
+                 UpdateProtect(e);
+@@ -1783,14 +1834,14 @@ namespace TorrStreamTorrServer
+ 
+         int PieceLengthOf(TorrEntry e) { return e.Manager?.Torrent?.PieceLength ?? 0; }
+ 
+-        int AheadPieces(int pieceLength)
++        int AheadPieces(TorrEntry e, int pieceLength)
+         {
+-            return (int)Math.Max(2, Settings.CacheSize * Settings.ReaderReadAHead / 100 / pieceLength);
++            return (int)Math.Max(2, (e.Store?.Capacity ?? Settings.CacheSize) * Settings.ReaderReadAHead / 100 / pieceLength);
+         }
+ 
+-        int BehindPieces(int pieceLength)
++        int BehindPieces(TorrEntry e, int pieceLength)
+         {
+-            return (int)Math.Max(1, Settings.CacheSize * (100 - Settings.ReaderReadAHead) / 100 / pieceLength);
++            return (int)Math.Max(1, (e.Store?.Capacity ?? Settings.CacheSize) * (100 - Settings.ReaderReadAHead) / 100 / pieceLength);
+         }
+ 
+         static int PieceOf(TorrReader r, int pieceLength)
+@@ -1843,6 +1894,7 @@ namespace TorrStreamTorrServer
+         {
+             int pl = PieceLengthOf(e);
+             var live = e.Readers.Where(r => !r.Closed && r.Stat.File != null).ToList();
++            if (live.Count == 0 && e.PauseWindow != null) live.Add(e.PauseWindow);
+             if (pl <= 0 || live.Count == 0)
+             {
+                 e.Protect = new int[0];
+@@ -1850,8 +1902,11 @@ namespace TorrStreamTorrServer
+                 e.Window = ReadWindow.None;
+                 return;
+             }
+-            int ahead = AheadPieces(pl), behind = BehindPieces(pl);
++            int ahead = AheadPieces(e, pl), behind = BehindPieces(e, pl);
+             var primary = PrimaryOf(live);
++            var pause = e.PauseWindow;
++            if (pause != null && primary.PlaybackSession == pause.PlaybackSession && primary.Stat.Id == pause.Stat.Id)
++                ahead = Math.Min(ahead, Math.Max(1, WindowEnd(pause, pl, int.MaxValue) - PieceOf(primary, pl) + 1));
+             // Главный — всё окно; остальные — кусок под позицией (его читают сейчас)
+             // жёстко и следующий мягко: качаются у них только эти 2 куска
+             // (WindowRequester), а прочее, что осталось от них в памяти, — обычный кэш
+@@ -1885,7 +1940,8 @@ namespace TorrStreamTorrServer
+             {
+                 Primary = pp,
+                 PrimaryEnd = Math.Max(pp, WindowEnd(primary, pl, pp + ahead - 1)),
+-                PrimaryOffset = primary.Stat.File.OffsetInTorrent + Math.Min(primary.Position, Math.Max(0, primary.Stat.Length - 1)),
++                // A verified reader cannot move until every block in its current piece arrives.
++                PrimaryOffset = Settings.ResponsiveMode ? primary.Stat.File.OffsetInTorrent + Math.Min(primary.Position, Math.Max(0, primary.Stat.Length - 1)) : -1,
+                 Secondary = live.Where(r => r != primary).Select(r => PieceOf(r, pl)).Distinct().Where(x => x != pp).ToArray(),
+             };
+         }
+@@ -2010,7 +2066,7 @@ namespace TorrStreamTorrServer
+         /// </summary>
+         public bool Preload(TorrEntry e, FileStat f, Func<bool> aborted)
+         {
+-            long size = Math.Min(f.Length, Settings.CacheSize * Settings.PreloadCache / 100);
++            long size = Math.Min(f.Length, Math.Min(Settings.CacheSize, 64L << 20) * Settings.PreloadCache / 100);
+             if (size <= 0)
+             {
+                 // Предзагрузка выключена — без размера от прошлой, иначе Lampa ждёт его
+@@ -2019,7 +2075,7 @@ namespace TorrStreamTorrServer
+             }
+             int pl;
+             lock (sync) pl = PieceLengthOf(e);
+-            long tail = Math.Max(pl, 8L << 20);
++            long tail = Math.Max(pl, 512L << 10);
+             long headEnd = size - tail;
+             if (headEnd < 0) headEnd = size;
+             headEnd = Math.Min(headEnd, f.Length);
+@@ -2036,7 +2092,8 @@ namespace TorrStreamTorrServer
+             // 60 МБ вперёд, забивало кэш и канал, пока конец файла ждал
+             var rh = OpenReader(e, f, 0, headEnd, preload: true);
+             int stopGen;
+-            lock (sync) { e.Preloading = true; e.PreloadSize = total; e.PreloadedBytes = 0; stopGen = e.PreloadStop; }
++            lock (sync) { e.Preloading = true; e.PreloadSize = total; e.PreloadedBytes = 0; stopGen = e.PreloadStop;
++                e.HeadDone = e.TailDone = 0; e.HeadGoal = headEnd; e.TailGoal = total - headEnd; }
+             long headDone = 0, tailDone = 0;
+             bool failed = false;
+             string yielded = null;
+@@ -2046,7 +2103,10 @@ namespace TorrStreamTorrServer
+                 if (yielded == null) yielded = PreloadYield(e, f, stopGen);
+                 return yielded != null || aborted();
+             };
+-            Action report = () => { lock (sync) e.PreloadedBytes = Interlocked.Read(ref headDone) + Interlocked.Read(ref tailDone); };
++            Action report = () => { lock (sync) {
++                e.HeadDone = Interlocked.Read(ref headDone); e.TailDone = Interlocked.Read(ref tailDone);
++                e.PreloadedBytes = e.HeadDone + e.TailDone;
++            } };
+             try
+             {
+                 Task tailTask = Task.CompletedTask;
+@@ -2078,9 +2138,9 @@ namespace TorrStreamTorrServer
+                 if (yielded != null)
+                 {
+                     log(e.Hash + ": предзагрузка файла " + f.Id + " остановлена — " + yielded);
+-                    return true;
++                    return yielded == "файл уже смотрят";
+                 }
+-                return !failed;
++                return !failed && headDone == headEnd && tailDone == total - headEnd;
+             }
+             finally
+             {
+@@ -2120,6 +2180,43 @@ namespace TorrStreamTorrServer
+             return null;
+         }
+ 
++        // A pause retains one fixed small window beyond the actual media cursor, even if
++        // AVPlay closes its HTTP range. Polls renew the lease without moving its end.
++        public void PlaybackHeartbeat(TorrEntry e, int id, string session, long after, bool paused, long available)
++        {
++            lock (sync)
++            {
++                var store = e.Store;
++                if (store == null || string.IsNullOrEmpty(session)) return;
++                var r = e.LastMediaReader;
++                bool matches = r != null && r.Stat.Id == id && r.PlaybackSession == session && r.Seq > after;
++                var old = e.PauseWindow;
++                if (!paused || !matches || (old != null && (old.PlaybackSession != session || old.Stat.Id != id || old.Seq <= after)))
++                    e.PauseWindow = null;
++                if (paused && matches)
++                {
++                    e.PauseUpdatedMs = Now();
++                    if (e.PauseWindow == null)
++                    {
++                        long start = Interlocked.Read(ref r.SentThrough);
++                        long ahead = store.VerifiedRun(r.Stat.File.OffsetInTorrent + start, r.Stat.Length - start);
++                        long budget = Math.Min(store.Capacity * Settings.ReaderReadAHead / 100, ahead + (32L << 20));
++                        e.PauseWindow = new TorrReader { Entry=e, Stat=r.Stat, Position=start, Seq=r.Seq,
++                            Limit=Math.Min(r.Stat.Length,start+budget), PlaybackSession=session };
++                    }
++                }
++                bool grow = !paused && matches && !e.MemoryLimited && store.Capacity < Settings.CacheSize &&
++                    available >= (256L << 20) && Now() - e.CacheGrewMs >= 4000 &&
++                    store.Filled >= store.Capacity - PieceLengthOf(e);
++                if (grow)
++                {
++                    store.Capacity = Math.Min(Settings.CacheSize, store.Capacity + (64L << 20));
++                    e.CacheGrewMs = Now();
++                }
++                if (grow || old != e.PauseWindow) UpdateProtect(e);
++            }
++        }
++
+         // ==================== состояние для API ====================
+ 
+         static readonly string[] StatNames = { "Torrent added", "Torrent getting info", "Torrent preload", "Torrent working", "Torrent closed", "Torrent in db" };
+@@ -2137,7 +2234,7 @@ namespace TorrStreamTorrServer
+         /// из списка пользователя (Accounts.cs): название, data, категория, время — его;
+         /// owners — у кого торрент в списке (видит админ)
+         /// </summary>
+-        public void WriteStatus(JsonWriter w, TorrEntry e, UserTorrent own = null, IEnumerable<string> owners = null)
++        public void WriteStatus(JsonWriter w, TorrEntry e, UserTorrent own = null, IEnumerable<string> owners = null, int fileId = 0, long offset = -1, string session = null, long afterReader = 0)
+         {
+             lock (sync)
+             {
+@@ -2168,10 +2265,25 @@ namespace TorrStreamTorrServer
+                 }
+                 if (m != null)
+                 {
++                    if (!m.HasMetadata)
++                    {
++                        lock (e.Diag)
++                        {
++                            w.Prop("discovery_retries", e.Diag.Boosts)
++                                .Prop("tracker_found", e.Diag.Tracker).Prop("dht_found", e.Diag.Dht)
++                                .Key("tracker_results").Obj();
++                            foreach (var t in e.Diag.Trackers) w.Prop(t.Key, t.Value);
++                            w.EndObj();
++                        }
++                        w.Prop("dht_nodes", engine.Dht.NodeCount);
++                    }
+                     long filled = e.Store != null ? e.Store.Filled : 0;
+                     long buffered, bufferSize;
+                     BufferState(e, filled, out buffered, out bufferSize);
+-                    w.Prop("loaded_size", filled)
++                    w.Prop("loaded_size", filled).Prop("cache_capacity", e.Store?.Capacity ?? 0L)
++                        .Prop("memory_limited", e.MemoryLimited).Prop("pause_window", e.PauseWindow != null)
++                        .Prop("head_done", e.HeadDone).Prop("head_goal", e.HeadGoal)
++                        .Prop("tail_done", e.TailDone).Prop("tail_goal", e.TailGoal)
+                         .Prop("preloaded_bytes", buffered).Prop("preload_size", bufferSize)
+                         .Prop("download_speed", (double)m.Monitor.DownloadRate).Prop("upload_speed", (double)m.Monitor.UploadRate)
+                         // Ждут — очередь MonoTorrent и свой запас (PeerPool), как pending у anacrolix
+@@ -2181,6 +2293,66 @@ namespace TorrStreamTorrServer
+                         .Prop("bytes_written", m.Monitor.DataBytesSent).Prop("bytes_read", m.Monitor.DataBytesReceived)
+                         .Prop("bytes_read_data", m.Monitor.DataBytesReceived).Prop("bytes_read_useful_data", m.Monitor.DataBytesReceived);
+                 }
++                if (fileId > 0 && e.Store != null)
++                {
++                    var f = FileById(e, fileId);
++                    if (f?.File != null && e.PinnedFile == f.File)
++                    {
++                        w.Prop("requesting", e.Window.Primary >= 0 && e.Requester?.HasRecentRequests == true);
++                        long progress = e.HeadDone + e.TailDone;
++                        if (f.DurationMs == 0 && progress > 0 && progress != f.DurationProbeAt)
++                        {
++                            f.DurationProbeAt = progress;
++                            f.DurationMs = MediaTitle.ReadDuration(e.Store, f);
++                        }
++                        if (f.DurationMs > 0) w.Prop("duration_ms", f.DurationMs);
++                    }
++                    if (f?.File != null && f.MediaTitle == null && e.PinnedFile == f.File &&
++                        e.HeadGoal > 0 && e.HeadDone >= e.HeadGoal && e.TailDone >= e.TailGoal)
++                        f.MediaTitle = MediaTitle.Read(e.Store, f);
++                    if (!string.IsNullOrEmpty(f?.MediaTitle)) w.Prop("media_title", f.MediaTitle);
++                }
++                if (fileId > 0 && offset >= 0 && e.Store != null && !string.IsNullOrEmpty(session))
++                {
++                    var file = FileById(e, fileId);
++                    if (file?.File != null && offset <= file.Length)
++                    {
++                        long end = offset;
++                        // Join only adjacent verified bytes and ranges actually sent to this player.
++                        // A separate HTTP request for the container index cannot jump over a hole.
++                        var readers = e.Readers.Where(r => !r.Closed && !r.Preload && r.Stat.Id == fileId
++                            && r.PlaybackSession == session && r.Seq > afterReader).OrderBy(r => r.RequestStart);
++                        foreach (var reader in readers)
++                        {
++                            end += e.Store.VerifiedRun(file.File.OffsetInTorrent + end, file.Length - end);
++                            if (reader.RequestStart > end) break;
++                            end = Math.Max(end, Interlocked.Read(ref reader.SentThrough));
++                        }
++                        end += e.Store.VerifiedRun(file.File.OffsetInTorrent + end, file.Length - end);
++                        var media = e.LastMediaReader;
++                        if (media != null && media.Stat.Id == fileId && media.PlaybackSession == session && media.Seq > afterReader)
++                        {
++                            long cursor = Interlocked.Read(ref media.SentThrough);
++                            long ahead = e.Store.VerifiedRun(file.File.OffsetInTorrent + cursor, file.Length - cursor);
++                            var pause = e.PauseWindow;
++                            if (pause != null && pause.Stat.Id == fileId && pause.PlaybackSession == session && pause.Seq > afterReader)
++                            {
++                                // During a pause AVPlay can drain the torrent cache into its own buffer.
++                                // Count only a continuous run at the fixed cursor, capped at the pause window.
++                                long from = pause.Position;
++                                long until = from + e.Store.VerifiedRun(file.File.OffsetInTorrent + from, pause.Limit - from);
++                                if (media.RequestStart <= until && cursor > until)
++                                {
++                                    until = Math.Min(cursor, pause.Limit);
++                                    until += e.Store.VerifiedRun(file.File.OffsetInTorrent + until, pause.Limit - until);
++                                }
++                                ahead = Math.Max(ahead, until - from);
++                            }
++                            w.Prop("reader_ahead", ahead);
++                        }
++                        w.Prop("buffer_end", end).Prop("reader_sequence", Interlocked.Read(ref readerSeq));
++                    }
++                }
+                 // Пока нет метаданных — без file_stats, как omitempty у TorrServer:
+                 // Lampa ждёт файлы, пока поля нет, а пустой [] (в JS это true)
+                 // сразу показывает «Пусто — не удалось извлечь подходящие файлы»
+@@ -2257,8 +2429,8 @@ namespace TorrStreamTorrServer
+                 pl = PieceLengthOf(e);
+                 if (pl > 0)
+                 {
+-                    ahead = AheadPieces(pl);
+-                    behind = BehindPieces(pl);
++                    ahead = AheadPieces(e, pl);
++                    behind = BehindPieces(e, pl);
+                     var live = e.Readers.Where(x => !x.Closed && x.Stat.File != null).ToList();
+                     var primary = PrimaryOf(live);
+                     foreach (var r in live)
+diff --git a/service/TorrSettings.cs b/service/TorrSettings.cs
+index 9f6cba6..3c15ce9 100644
+--- a/service/TorrSettings.cs
++++ b/service/TorrSettings.cs
+@@ -10,9 +10,9 @@ namespace TorrStreamTorrServer
+ {
+     public class TorrSettings
+     {
+-        public long CacheSize = 64L << 20;      // байт на торрент, как у TorrServer
++        public long CacheSize = 320L << 20;     // байт на торрент, как у TorrServer
+         public int ReaderReadAHead = 95;        // % кэша — вперёд от позиции читателя
+-        public int PreloadCache = 50;           // % кэша — предзагрузка
++        public int PreloadCache = 32;           // % кэша — предзагрузка
+         // Пиров на торрент, как у TorrServer. До 1.0.14 было 50: незавершённые
+         // подключения занимали места в лимите MonoTorrent — теперь под них запас
+         // (PeerRotation.Headroom), а лишних и медленных служба отключает
+@@ -20,7 +20,7 @@ namespace TorrStreamTorrServer
+         public int TorrentDisconnectTimeout = 30; // с без читателей — и торрент закрывается
+         public int PeersListenPort;             // 0 — выбрать при первом запуске
+         public bool EnableDHT = true;
+-        public bool EnableUPNP = true;
++        public bool EnableUPNP = false;
+         // uTP — пиры по UDP (Utp/). У TorrServer это DisableUTP — понимаем и его
+         public bool EnableUTP = true;
+         // IPv6-пиры, как EnableIPv6 у TorrServer (у него по умолчанию выключено): приём
+@@ -29,11 +29,11 @@ namespace TorrStreamTorrServer
+         public bool EnableIPv6 = true;
+         public int DownloadRateLimit;           // КБ/с, 0 — без ограничения
+         public int UploadRateLimit;
+-        public int RetrackersMode = 1;          // 1 — добавлять ретрекеры к magnet
++        public int RetrackersMode = 0;          // 1 — добавлять ретрекеры к magnet
+         // Как у TorrServer (по умолчанию включено): плееру — скачанные подряд блоки
+         // куска, не дожидаясь проверки хэша всего куска. Иначе при кусках по 8 МБ
+         // плеер секундами не получал ни байта и обрывал запрос
+-        public bool ResponsiveMode = true;
++        public bool ResponsiveMode = false;
+         // Внешний адрес, как PublicIPv4 у TorrServer: провайдер не даёт белого IP —
+         // порт пробрасывается с VPS (WireGuard + nginx), и трекерам, DHT и пирам надо
+         // сообщать адрес VPS. Можно «IP:порт» и имя хоста; пусто — не подменять.
+@@ -47,7 +47,7 @@ namespace TorrStreamTorrServer
+ 
+         // Версия набора умолчаний: settings.json пишется целиком (порт пиров при
+         // первом запуске), и старое умолчание там не отличить от выбранного
+-        const int SettingsVersion = 4;
++        const int SettingsVersion = 6;
+ 
+         Dictionary<string, object> extra = new Dictionary<string, object>();
+ 
+@@ -64,6 +64,13 @@ namespace TorrStreamTorrServer
+                     if ((o.Num("TorrStreamSettingsVersion") ?? 1) < 3) s.ResponsiveMode = true;
+                     // до 1.0.14 умолчание было 50 — на новое умолчание TorrServer
+                     if ((o.Num("TorrStreamSettingsVersion") ?? 1) < 4 && s.ConnectionsLimit == 50) s.ConnectionsLimit = 25;
++                    if ((o.Num("TorrStreamSettingsVersion") ?? 1) < 5)
++                    {
++                        if (s.CacheSize == (32L << 20)) s.CacheSize = 64L << 20;
++                        if (s.PreloadCache == 8) s.PreloadCache = 32;
++                    }
++                    if ((o.Num("TorrStreamSettingsVersion") ?? 1) < 6 && s.CacheSize == (64L << 20))
++                        s.CacheSize = 320L << 20;
+                 }
+             }
+             catch { }
+diff --git a/service/WindowRequester.cs b/service/WindowRequester.cs
+index 092bbd9..bcc6da8 100644
+--- a/service/WindowRequester.cs
++++ b/service/WindowRequester.cs
+@@ -80,6 +80,13 @@ namespace TorrStreamTorrServer
+         static readonly System.Diagnostics.Stopwatch Clock = System.Diagnostics.Stopwatch.StartNew();
+         readonly Dictionary<IRequester, PeerTrack> tracks = new Dictionary<IRequester, PeerTrack>();
+         long lastPruneMs;
++        long requestedAt = -10000;
++        public bool HasRecentRequests => Clock.ElapsedMilliseconds - System.Threading.Interlocked.Read(ref requestedAt) < 1500;
++        void NoteRequests(IRequester peer)
++        {
++            if (peer.AmRequestingPiecesCount > 0)
++                System.Threading.Interlocked.Exchange(ref requestedAt, Clock.ElapsedMilliseconds);
++        }
+ 
+         /// <summary>Сколько раз пир попадал в «не шлёт» и сколько его блоков отдали другим (для /cache)</summary>
+         public int Snubs { get; private set; }
+@@ -186,7 +193,10 @@ namespace TorrStreamTorrServer
+                         AddRequests(peer.Peer, peer.Available, otherAvailable, w.Primary, UrgentEnd(w), 2, (i + 1) * 2, w);
+ 
+             foreach (var peer in peers)
++            {
+                 AddRequests(peer.Peer, peer.Available, otherAvailable, w);
++                NoteRequests(peer.Peer);
++            }
+         }
+ 
+         public void AddRequests(IRequester peer, ReadOnlyBitField available, ReadOnlySpan<ReadOnlyBitField> allPeers)
+@@ -195,6 +205,7 @@ namespace TorrStreamTorrServer
+             var w = Current();
+             if (w.Primary < 0) return;
+             AddRequests(peer, available, allPeers, w);
++            NoteRequests(peer);
+         }
+ 
+         void AddRequests(IRequester peer, ReadOnlyBitField available, ReadOnlySpan<ReadOnlyBitField> allPeers, ReadWindow w)
+diff --git a/service/tizen-manifest.xml b/service/tizen-manifest.xml
+index 6b02e28..67b9845 100644
+--- a/service/tizen-manifest.xml
++++ b/service/tizen-manifest.xml
+@@ -1,30 +1,15 @@
+-<?xml version="1.0" encoding="utf-8"?>
+-<!--
+-  TorrServer на C# для TorrStream (Tizen TV, прежде всего 5.5, где официальный
+-  TorrServer не запускается). Стартует вместе с телевизором (on-boot,
+-  launch_on_event), её же будит страница пакета (tizen.application.launch), и
+-  живёт в фоне: API TorrServer на :8090 всех адресов телевизора.
+-  Собирается гибридом в MonoServer-Tizen.wgt (tools/build.py): package при сборке заменяется на package веб-приложения.
+-  Метаданные — как у службы ffprobe (проверены на Tizen 5.5 и 9). Программы
+-  служба не запускает, поэтому exec.bin, fork и process.* не нужны.
+--->
+-<manifest xmlns="http://tizen.org/ns/packages" api-version="4.0" package="online.torrstream.torrserver" version="1.0.39">
++<manifest xmlns="http://tizen.org/ns/packages" api-version="4.0" package="org.local.peerplayer.engine" version="1.0.39">
+     <profile name="tv" />
+-    <service-application appid="online.torrstream.torrserver" exec="TorrStreamTorrServer.dll" multiple="false" nodisplay="false" taskmanage="false" on-boot="true" type="dotnet" launch_mode="caller">
++    <service-application appid="org.local.peerplayer.engine" exec="TorrStreamTorrServer.dll" multiple="false" nodisplay="false" taskmanage="false" on-boot="false" type="dotnet" launch_mode="caller">
+         <label>MonoServer</label>
+         <icon>icon.png</icon>
+         <metadata key="http://samsung.com/tv/metadata/background.execution.support" value="true"/>
+-        <metadata key="http://developer.samsung.com/tizen/metadata/allow-on-boot"/>
+         <metadata key="http://samsung.com/tv/metadata/display.hidden" value="false"/>
+         <metadata key="http://samsung.com/tv/metadata/prelaunch.support" value="NotSupportSuspendDelay"/>
+         <metadata key="http://samsung.com/tv/metadata/application/watchdog.set" value="16,240"/>
+         <metadata key="http://tizen.org/metadata/prefer_dotnet_aot" value="true"/>
+         <metadata key="http://samsung.com/tv/metadata/application/read.metadata.from.hybrid.webapp"/>
+         <background-category value="background-network"/>
+-        <app-control>
+-            <operation name="http://tizen.org/appcontrol/operation/launch_on_event"/>
+-            <uri name="file:///tmp/firstscreen_done"/>
+-        </app-control>
+     </service-application>
+     <privileges>
+         <privilege>http://tizen.org/privilege/internet</privilege>

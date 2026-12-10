@@ -1,0 +1,16 @@
+{
+  "name": "s95f-torrent-player",
+  "version": "0.5.6",
+  "private": true,
+  "scripts": {
+    "build": "esbuild src/main.tsx --bundle --minify --target=chrome100 --outfile=widget/player.js"
+  },
+  "dependencies": {
+    "qrcode": "1.5.4",
+    "react": "18.3.1",
+    "react-dom": "18.3.1"
+  },
+  "devDependencies": {
+    "esbuild": "0.25.12"
+  }
+}

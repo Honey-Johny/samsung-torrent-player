@@ -1,0 +1,66 @@
+<!doctype html>
+<html lang="ru" data-screen="send"><head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta name="theme-color" content="#131714"><title>Torrent Player</title>
+<link rel="icon" href="{{ICON}}">
+<style>
+{{FONTS}}
+:root{color-scheme:dark;--paper:#f3f7ef;--muted:#bfcec1;--accent:#75de91;--line:rgba(200,230,205,.24);font:16px/1.45 "Golos Text",sans-serif;color:var(--paper);background:#131714}
+*{box-sizing:border-box}[hidden]{display:none!important}
+body{margin:0;min-height:100vh;min-height:100svh;padding:clamp(22px,6vh,64px) max(20px,env(safe-area-inset-right)) max(26px,env(safe-area-inset-bottom)) max(20px,env(safe-area-inset-left));background:radial-gradient(ellipse at 100% 12%,#274530,#1a251e 48%,#131714 84%)}
+main{width:min(100%,32rem);margin:auto}header{display:flex;align-items:center;gap:.55rem;font-size:1.18rem;font-weight:600;letter-spacing:-.035em}
+header img{width:1.8rem;height:1.8rem;border-radius:.3rem}
+h1{font-size:clamp(2rem,8.6vw,3.35rem);line-height:1.06;letter-spacing:-.045em;margin:clamp(28px,6vh,64px) 0 1.65rem;font-weight:600}
+h1 span{color:var(--accent)}button,textarea,input{font:inherit}
+.file{position:relative;display:flex;align-items:center;gap:14px;min-height:82px;padding:16px;border:1px dashed #6a8d73;background:rgba(18,25,20,.55);border-radius:12px;cursor:pointer}
+.file input{position:absolute;inset:0;opacity:0;width:100%;height:100%;cursor:pointer}
+.file-icon{font-size:1.8rem;line-height:1;color:var(--accent)}.file-copy{min-width:0}.file-copy b{font-weight:600;display:block;overflow-wrap:anywhere}.file-copy small{color:var(--muted)}
+.divider{display:flex;gap:.85em;align-items:center;margin:1.1rem 0;color:var(--muted);font-size:.82rem}
+.divider::before,.divider::after{content:"";height:1px;background:var(--line);flex:1}
+label[for=link]{display:block;font-weight:600;margin-bottom:.45rem}
+textarea{width:100%;min-height:78px;padding:.8rem 1rem;display:block;color:var(--paper);background:#17201a;border:1px solid var(--line);border-radius:10px;resize:vertical}
+textarea::placeholder{color:#9aad9e}
+button{width:100%;margin:1.25rem 0 0;padding:.85rem 1rem;min-height:50px;background:var(--accent);color:#112115;border:0;border-radius:10px;font-weight:600;cursor:pointer}
+button:disabled{opacity:.68}.file:focus-within,textarea:focus-visible,button:focus-visible{outline:3px solid #b6efc2;outline-offset:3px}
+#status{margin:.8rem 0;color:#ffd5bf;overflow-wrap:anywhere}#status:empty{display:none}
+#success:not([hidden]) ~ #status,.result{border-top:1px solid var(--line);padding-top:1.1rem;color:var(--muted)}
+html[data-screen=expired] #sender,html:not([data-screen=expired]) #expired{display:none}
+</style></head><body><main>
+<header><img src="{{ICON}}" alt="">Torrent Player</header>
+<section id="sender"><h1>Открыть фильм<br><span>на телевизоре</span></h1>
+<form id="form">
+<label class="file"><input id="file" type="file" accept=".torrent,application/x-bittorrent" aria-label="Выбрать торрент-файл">
+<span class="file-icon" aria-hidden="true">＋</span><span class="file-copy"><b id="filename">Выбрать .torrent</b><small id="filehint">Файл с телефона · до 2 МиБ</small></span></label>
+<div class="divider">или</div>
+<label for="link">Magnet-ссылка</label><textarea id="link" rows="2" placeholder="magnet:?xt=…" autocapitalize="off" spellcheck="false"></textarea>
+<button id="send" type="submit">Отправить на телевизор</button>
+</form></section>
+<section id="success" hidden><h1>Передано<br><span>на телевизор</span></h1></section>
+<section id="expired"><h1>Ссылка <span>истекла</span></h1><p class="result">Отсканируйте QR-код на экране Torrent Player ещё раз.</p></section>
+<p id="status" role="status" aria-live="polite"></p>
+</main><script>
+const file=document.getElementById("file"), link=document.getElementById("link"), send=document.getElementById("send"), statusLine=document.getElementById("status");
+function showFile(){
+  document.getElementById("filename").textContent=file.files.length?file.files[0].name:"Выбрать .torrent";
+  document.getElementById("filehint").textContent=file.files.length?"Нажмите, чтобы заменить":"Файл с телефона · до 2 МиБ";
+  statusLine.textContent="";
+}
+file.onchange=()=>{if(file.files.length)link.value="";showFile()};
+link.oninput=()=>{if(link.value.trim() && file.files.length){file.value="";showFile()}statusLine.textContent=""};
+document.getElementById("form").onsubmit=async event=>{
+  event.preventDefault();if(send.disabled)return;
+  const f=file.files[0], m=link.value.trim();
+  if(!f && !m){statusLine.textContent="Выберите .torrent или вставьте magnet-ссылку.";return}
+  if(f && (!f.size || f.size>2*1024*1024)){statusLine.textContent="Выберите непустой файл размером до 2 МиБ.";return}
+  if(!f && !/^magnet:\?/i.test(m)){statusLine.textContent="Ссылка должна начинаться с magnet:?";link.focus();return}
+  send.disabled=file.disabled=link.disabled=true;send.textContent="Отправляем…";statusLine.textContent="";
+  try{
+    const response=await fetch(location.pathname,{method:"POST",body:f||m});
+    if(response.status===404){document.documentElement.dataset.screen="expired";return}
+    if(!response.ok){statusLine.textContent=await response.text()||"Не удалось передать. Попробуйте ещё раз.";return}
+    document.getElementById("sender").hidden=true;
+    const success=document.getElementById("success");success.hidden=false;statusLine.textContent="Можно закрыть эту страницу и продолжить на телевизоре.";success.tabIndex=-1;success.focus();
+  }catch{statusLine.textContent="Нет связи с телевизором. Проверьте Wi-Fi и повторите отправку."}
+  finally{send.disabled=file.disabled=link.disabled=false;send.textContent="Отправить на телевизор"}
+};
+</script></body></html>
